@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Build artifacts
+/ipatool-gui
+/ipa-downloader
+build/bin/
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/package.json.md5
+
+# Editor
+.idea/
+.vscode/
+*.swp
