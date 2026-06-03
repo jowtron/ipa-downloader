@@ -10,8 +10,20 @@ export function DefaultOutputDir() {
   return window['go']['main']['App']['DefaultOutputDir']();
 }
 
+export function DeviceConnected() {
+  return window['go']['main']['App']['DeviceConnected']();
+}
+
 export function Download(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['Download'](arg1, arg2, arg3, arg4);
+}
+
+export function InvalidateSignedInDSID() {
+  return window['go']['main']['App']['InvalidateSignedInDSID']();
+}
+
+export function ListInstalledApps() {
+  return window['go']['main']['App']['ListInstalledApps']();
 }
 
 export function ListVersions(arg1) {
@@ -26,10 +38,18 @@ export function Logout() {
   return window['go']['main']['App']['Logout']();
 }
 
+export function LookupArtwork(arg1) {
+  return window['go']['main']['App']['LookupArtwork'](arg1);
+}
+
 export function PickOutputDir() {
   return window['go']['main']['App']['PickOutputDir']();
 }
 
 export function Search(arg1, arg2) {
   return window['go']['main']['App']['Search'](arg1, arg2);
+}
+
+export function SignedInDSID() {
+  return window['go']['main']['App']['SignedInDSID']();
 }

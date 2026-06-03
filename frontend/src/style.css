@@ -105,6 +105,22 @@ button.ghost:hover:not(:disabled) {
   color: #e7ecf3;
 }
 
+/* When an iPhone is plugged in and visible to libimobiledevice, the "From
+   iPhone" button gently pulses so the user knows the action is live. */
+button.ghost.connected {
+  border-color: #4a78c2;
+  color: #d6e4f7;
+  animation: iphone-pulse 2.4s ease-in-out infinite;
+}
+@keyframes iphone-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(74, 120, 194, 0.55), 0 0 12px 0 rgba(74, 120, 194, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(74, 120, 194, 0.0), 0 0 18px 2px rgba(74, 120, 194, 0.55);
+  }
+}
+
 .signin-current {
   background: #122236;
   border: 1px solid #233146;
@@ -187,7 +203,9 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .results {
   flex: 1;
   overflow-y: auto;
-  padding: 8px 0;
+  /* No top padding: filter bar (when present) sits flush against the controls
+     above. Bottom keeps a little breathing room before the status footer. */
+  padding: 0 0 8px 0;
 }
 
 .empty {
@@ -213,6 +231,26 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
       transparent var(--progress));
   transition: background 0.18s ease-out;
 }
+
+/* App icon thumbnail on iPhone-list rows (lazy-fetched from iTunes lookup).
+   No background, no shadow — Apple's artwork JPGs already have the visual
+   weight they need; anything behind shows as a ring at the rounded corners. */
+.row-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 0.18s ease-out;
+  /* Hide the browser's broken-image glyph when src never resolves (delisted
+     apps): no border, no alt-text, transparent text colour. */
+  color: transparent;
+  font-size: 0;
+  border: 0;
+}
+.row-icon.loaded { opacity: 1; }
+.row-icon:not(.loaded) { width: 0; margin: 0; }
 
 .row.downloading {
   background:
@@ -245,6 +283,157 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   margin-left: 6px;
   vertical-align: middle;
 }
+
+.row-badge-iphone {
+  background: #2c5da3;
+  color: white;
+}
+
+/* Per-row Apple ID (DSID) chip */
+.dsid-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #2a3850;
+  color: #b9c4d6;
+  white-space: nowrap;
+  cursor: help;
+}
+.dsid-chip.dsid-match {
+  background: #1f3a2a;
+  color: #9be0a8;
+  border: 1px solid #2c5b3e;
+}
+.dsid-chip.dsid-mismatch {
+  background: #3a1f24;
+  color: #ffb1b1;
+  border: 1px solid #5b2c34;
+}
+.dsid-chip.dsid-unknown {
+  background: #2a3850;
+  color: #98a3b6;
+}
+
+/* App Store itemId chip — shown when we resolved the ID from device metadata */
+.appid-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(74, 120, 194, 0.18);
+  color: #9bc6e0;
+  border: 1px solid rgba(74, 120, 194, 0.35);
+  cursor: help;
+  white-space: nowrap;
+}
+
+/* Inline App ID retry input shown when ipatool can't resolve a delisted bundle */
+.app-id-retry {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 4px 0;
+  width: 100%;
+  align-items: center;
+}
+.app-id-input {
+  flex: 1;
+  background: #0f1928;
+  border: 1px solid #5b2c34;
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: #e7ecf3;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  outline: none;
+}
+.app-id-input:focus { border-color: #4a78c2; }
+.app-id-retry-btn { padding: 6px 12px; font-size: 12px; }
+.app-id-cancel { padding: 6px 12px; font-size: 12px; }
+
+/* Sticky filter bar above iPhone-list rows */
+.filter-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 16px;
+  background: linear-gradient(to bottom, #1b2636 80%, transparent);
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid #233146;
+}
+.filter-input-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+}
+.filter-bar input {
+  flex: 1;
+  background: #0f1928;
+  border: 1px solid #2b3a52;
+  border-radius: 6px;
+  padding: 6px 28px 6px 10px; /* extra right padding leaves room for clear button */
+  color: #e7ecf3;
+  font-size: 13px;
+  outline: none;
+}
+.filter-bar input:focus { border-color: #4a78c2; }
+.filter-clear {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  background: #2b3a52;
+  color: #98a3b6;
+  border: none;
+  font-size: 14px;
+  line-height: 1;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.filter-clear.visible { display: flex; }
+.filter-clear:hover { background: #4a78c2; color: white; }
+.filter-count {
+  font-size: 12px;
+  color: #98a3b6;
+  font-variant-numeric: tabular-nums;
+  min-width: 60px;
+  text-align: right;
+}
+
+/* "Sign in as owner" — shown when a row's DSID differs from the signed-in one */
+.signin-as-owner {
+  background: rgba(218, 99, 99, 0.18);
+  color: #ffb1b1;
+  border: 1px dashed rgba(218, 99, 99, 0.45);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.signin-as-owner:hover { background: rgba(218, 99, 99, 0.32); color: #ffd0d0; }
+
+/* "Use App ID" inline link on iPhone-list rows */
+.app-id-link {
+  background: transparent;
+  color: #4a78c2;
+  border: 1px dashed rgba(74, 120, 194, 0.4);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.app-id-link:hover { background: rgba(74, 120, 194, 0.15); color: #6a9be0; }
 
 /* Version chip + dropdown */
 .version-chip {

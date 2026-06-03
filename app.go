@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,12 +25,69 @@ import (
 )
 
 const ipatoolBin = "/opt/homebrew/bin/ipatool"
+const idevInstallerBin = "/opt/homebrew/bin/ideviceinstaller"
+const idevIDBin = "/opt/homebrew/bin/idevice_id"
+const plutilBin = "/usr/bin/plutil"
+const securityBin = "/usr/bin/security"
+
+// ipatool stores its account in the macOS Keychain under this service name
+// (see ipatool source: cmd/constants.go). The stored value is a JSON blob
+// containing directoryServicesIdentifier (DSID), email, name, etc.
+const ipatoolKeychainService = "ipatool-auth.service"
+
+// dataAsString rewrites every <data>BASE64</data> in a plist XML stream as
+// <string>BASE64</string> so that plutil's JSON converter — which refuses to
+// emit binary data — can handle the document. Used for iTunesMetadata, which
+// ideviceinstaller returns as a <data>-wrapped nested plist.
+var dataAsString = regexp.MustCompile(`(?s)<data>\s*([A-Za-z0-9+/=\s]+?)\s*</data>`)
+
+// itemIDRe pulls itemId (the App Store numeric ID) straight out of an
+// iTunesMetadata.plist's XML — far simpler than parsing the whole inner plist,
+// which contains <date> elements plutil also rejects.
+var itemIDRe = regexp.MustCompile(`<key>itemId</key>\s*<integer>(\d+)</integer>`)
+
+// storefrontRe pulls the two-letter ISO country code for the App Store the app
+// was purchased from (e.g. "AU", "US"). Region-locked apps (AusPost, Service
+// NSW, etc.) only appear in their home country's lookup endpoint, so we need
+// to query the right one to find their artwork. The value is stored
+// case-insensitively across iOS versions (older: uppercase, newer: lowercase).
+var storefrontRe = regexp.MustCompile(`<key>storefrontCountryCode</key>\s*<string>([A-Za-z]{2})</string>`)
+
+// plistToXML normalises an iTunesMetadata blob to XML form so our regex
+// extractors work. Many recent iOS builds store iTunesMetadata as binary plist
+// (bplist00) instead of XML — the regex would silently miss every key. A
+// no-op when input is already XML.
+func plistToXML(b []byte) []byte {
+	if !bytes.HasPrefix(b, []byte("bplist00")) {
+		return b
+	}
+	cmd := exec.Command(plutilBin, "-convert", "xml1", "-o", "-", "-")
+	cmd.Stdin = bytes.NewReader(b)
+	out, err := cmd.Output()
+	if err != nil {
+		return b
+	}
+	return out
+}
 
 type App struct {
-	ctx context.Context
+	ctx          context.Context
+	dsidOnce     sync.Once
+	cachedDSID   string
 }
 
 func NewApp() *App { return &App{} }
+
+// dsidCachePath returns the on-disk cache for the signed-in DSID. The DSID is
+// not a secret (it's just an account number), so storing it in plaintext is
+// fine and lets us avoid prompting the user for keychain access on every launch.
+func dsidCachePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "Library", "Application Support", "ipatool-gui", "dsid")
+}
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
@@ -57,6 +118,15 @@ type AppResult struct {
 type SearchResponse struct {
 	Count int         `json:"count"`
 	Apps  []AppResult `json:"apps"`
+}
+
+type InstalledApp struct {
+	BundleID   string `json:"bundleID"`
+	Name       string `json:"name"`
+	Version    string `json:"version"`
+	DSID       string `json:"dsid"`
+	AppStoreID string `json:"appStoreID"` // numeric Apple "itemId"; empty if app wasn't installed from the App Store
+	Storefront string `json:"storefront"` // two-letter country code (e.g. "AU", "US"); empty if unknown
 }
 
 type Version struct {
@@ -134,6 +204,7 @@ func (a *App) Login(email, password, authCode string) LoginResult {
 	if strings.TrimSpace(authCode) != "" {
 		args = append(args, "--auth-code", authCode)
 	}
+	a.InvalidateSignedInDSID()
 	out, errOut, err := a.runIpatool(args...)
 	line := firstJSON(out)
 	if line == nil {
@@ -174,6 +245,7 @@ func needs2FA(msg string) bool {
 
 func (a *App) Logout() error {
 	_, _, err := a.runIpatool("auth", "revoke")
+	a.InvalidateSignedInDSID()
 	return err
 }
 
@@ -205,6 +277,217 @@ func (a *App) Search(term string, limit int) (SearchResponse, error) {
 		return SearchResponse{}, errors.New(firstNonEmpty(raw.Error, raw.Message, err.Error()))
 	}
 	return SearchResponse{Count: raw.Count, Apps: raw.Apps}, nil
+}
+
+// ListInstalledApps queries a USB-connected iOS device for installed user apps
+// via ideviceinstaller, parses the XML plist output via plutil, and returns
+// a sorted list of {bundleID, name, version}.
+func (a *App) ListInstalledApps() ([]InstalledApp, error) {
+	if _, err := os.Stat(idevInstallerBin); err != nil {
+		return nil, errors.New("ideviceinstaller not found at " + idevInstallerBin + " — install with `brew install ideviceinstaller`")
+	}
+
+	// Request iTunesMetadata as well — that plist carries the App Store itemId
+	// (numeric ID), purchaseDate, and the original purchasing Apple ID. With it
+	// we can download by -i (numeric App ID), which works even for delisted apps
+	// that Apple has wiped from the public bundle-ID lookup index.
+	// Note: -a restricts the result to ONLY the listed attributes, so we have to
+	// re-include the bundle/version/display-name fields too.
+	cmd := exec.Command(idevInstallerBin, "list", "--user",
+		"-a", "CFBundleIdentifier",
+		"-a", "CFBundleDisplayName",
+		"-a", "CFBundleName",
+		"-a", "CFBundleShortVersionString",
+		"-a", "CFBundleVersion",
+		"-a", "ApplicationDSID",
+		"-a", "iTunesMetadata",
+		"--xml")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		// Common error: no device connected / not trusted
+		if strings.Contains(strings.ToLower(msg), "no device found") {
+			msg = "No iPhone detected. Connect via USB, unlock, and tap Trust if prompted."
+		}
+		return nil, errors.New(msg)
+	}
+
+	// plutil refuses to convert any plist containing <data> elements to JSON
+	// (JSON has no native binary type, and plutil declines to emit base64
+	// strings). Pre-rewrite <data>...</data> as <string>...</string> — the
+	// base64 contents are already text, so the substitution is safe and the
+	// values come through as strings we can decode ourselves.
+	// We also strip embedded whitespace from the captured base64: plutil's XML
+	// formatter wraps data at 64 chars with newlines, and Go's strict
+	// base64.StdEncoding.DecodeString rejects them.
+	rawXML := dataAsString.ReplaceAllStringFunc(string(stdout.Bytes()), func(match string) string {
+		sub := dataAsString.FindStringSubmatch(match)
+		cleanB64 := strings.Join(strings.Fields(sub[1]), "")
+		return "<string>" + cleanB64 + "</string>"
+	})
+
+	// Convert plist XML → JSON via plutil so we can unmarshal without a plist lib
+	pcmd := exec.Command(plutilBin, "-convert", "json", "-o", "-", "-")
+	pcmd.Stdin = strings.NewReader(rawXML)
+	var jbuf, perr bytes.Buffer
+	pcmd.Stdout = &jbuf
+	pcmd.Stderr = &perr
+	if err := pcmd.Run(); err != nil {
+		return nil, fmt.Errorf("plutil: %s: %s", err, strings.TrimSpace(perr.String()))
+	}
+
+	var arr []map[string]any
+	if jerr := json.Unmarshal(jbuf.Bytes(), &arr); jerr != nil {
+		return nil, fmt.Errorf("parse: %w", jerr)
+	}
+
+	apps := make([]InstalledApp, 0, len(arr))
+	for _, m := range arr {
+		bundleID, _ := m["CFBundleIdentifier"].(string)
+		if bundleID == "" {
+			continue
+		}
+		name, _ := m["CFBundleDisplayName"].(string)
+		if name == "" {
+			name, _ = m["CFBundleName"].(string)
+		}
+		if name == "" {
+			name = bundleID
+		}
+		version, _ := m["CFBundleShortVersionString"].(string)
+		if version == "" {
+			version, _ = m["CFBundleVersion"].(string)
+		}
+		// ApplicationDSID is the Apple ID account number that holds the license
+		// for this install. plutil emits it as a JSON number → float64 in Go.
+		var dsid string
+		switch v := m["ApplicationDSID"].(type) {
+		case float64:
+			dsid = strconv.FormatInt(int64(v), 10)
+		case string:
+			dsid = v
+		}
+		// iTunesMetadata is a nested plist (App Store purchase metadata). plutil
+		// renders <data> as a base64 string in JSON, so we have to decode and then
+		// re-parse the inner plist to pull out itemId (the App Store ID) and the
+		// storefront country code (needed for region-locked artwork lookup).
+		var appStoreID, storefront string
+		if b64, ok := m["iTunesMetadata"].(string); ok && b64 != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
+				xml := plistToXML(raw)
+				if id := itemIDRe.FindSubmatch(xml); len(id) >= 2 {
+					appStoreID = string(id[1])
+				}
+				if sf := storefrontRe.FindSubmatch(xml); len(sf) >= 2 {
+					storefront = strings.ToLower(string(sf[1]))
+				}
+			}
+		}
+		apps = append(apps, InstalledApp{
+			BundleID:   bundleID,
+			Name:       name,
+			Version:    version,
+			DSID:       dsid,
+			AppStoreID: appStoreID,
+			Storefront: storefront,
+		})
+	}
+
+	sort.Slice(apps, func(i, j int) bool {
+		return strings.ToLower(apps[i].Name) < strings.ToLower(apps[j].Name)
+	})
+	return apps, nil
+}
+
+// DeviceConnected returns true when at least one paired iOS device is currently
+// reachable over USB. Used by the UI to "wake up" the From-iPhone button as
+// soon as the user plugs a phone in. Polled every few seconds — `idevice_id -l`
+// is a fast no-network call that just enumerates the usbmuxd registry.
+func (a *App) DeviceConnected() bool {
+	if _, err := os.Stat(idevIDBin); err != nil {
+		return false
+	}
+	cmd := exec.Command(idevIDBin, "-l")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
+// SignedInDSID returns the directoryServicesIdentifier of the Apple ID that
+// ipatool is currently signed in as. The DSID is the per-account number that
+// Apple uses to scope purchase/install licenses, and it matches the
+// ApplicationDSID stamped into every installed app's plist on the device.
+//
+// Cached per-process via sync.Once and also persisted to a plain file under
+// ~/Library/Application Support/ipatool-gui/dsid so subsequent launches don't
+// trigger a keychain access prompt. The DSID is not a credential — it's a
+// public-by-construction account number — so plaintext persistence is fine.
+//
+// Returns "" if the entry can't be read (signed out, denied, etc.).
+func (a *App) SignedInDSID() string {
+	a.dsidOnce.Do(func() {
+		// 1. Try the on-disk cache first — no prompt, instant.
+		if p := dsidCachePath(); p != "" {
+			if b, err := os.ReadFile(p); err == nil {
+				if v := strings.TrimSpace(string(b)); v != "" {
+					a.cachedDSID = v
+					return
+				}
+			}
+		}
+		// 2. Cache miss — read the keychain entry (may prompt). On success,
+		//    persist so future launches skip the prompt entirely.
+		cmd := exec.Command(securityBin, "find-generic-password", "-s", ipatoolKeychainService, "-w")
+		out, err := cmd.Output()
+		if err != nil {
+			return
+		}
+		var raw struct {
+			DSID string `json:"directoryServicesIdentifier"`
+		}
+		if jerr := json.Unmarshal(bytes.TrimSpace(out), &raw); jerr != nil {
+			return
+		}
+		a.cachedDSID = raw.DSID
+		if raw.DSID != "" {
+			if p := dsidCachePath(); p != "" {
+				_ = os.MkdirAll(filepath.Dir(p), 0o755)
+				_ = os.WriteFile(p, []byte(raw.DSID), 0o600)
+			}
+		}
+	})
+	return a.cachedDSID
+}
+
+// InvalidateSignedInDSID clears both the in-memory and on-disk cache so the
+// next SignedInDSID() call re-reads from the keychain. Called on sign-in /
+// sign-out so the chip colours track the active account.
+func (a *App) InvalidateSignedInDSID() {
+	a.cachedDSID = ""
+	a.dsidOnce = sync.Once{}
+	if p := dsidCachePath(); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+// extractItemID pulls the App Store numeric itemId from an iTunesMetadata.plist
+// blob (XML format, as Apple ships it inside IPAs). We avoid plutil here for
+// two reasons: (1) plutil's JSON converter rejects <date> elements, which this
+// plist contains; (2) we only need one field, so a targeted regex is simpler
+// than a full parse. Returns "" if the field isn't present (sideloaded apps).
+func extractItemID(plistBytes []byte) string {
+	match := itemIDRe.FindSubmatch(plistBytes)
+	if len(match) < 2 {
+		return ""
+	}
+	return string(match[1])
 }
 
 func (a *App) PickOutputDir() (string, error) {
@@ -440,6 +723,83 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// ArtworkRequest pairs an App Store ID with the storefront it was purchased in.
+// Region-locked apps (AusPost, Service NSW, etc.) only show up in their home
+// storefront, so we have to query the right one per app.
+type ArtworkRequest struct {
+	ID         string `json:"id"`
+	Storefront string `json:"storefront"` // two-letter ISO; defaults to "us" if empty
+}
+
+// LookupArtwork batches iTunes lookup calls, grouped by storefront, and
+// returns a map of id → artworkUrl100. Delisted apps simply won't appear in
+// the response (Apple wipes them from this endpoint), which we surface as an
+// empty string so the UI can render a placeholder icon. Best-effort; any
+// network or JSON error returns whatever partial map was filled in.
+func (a *App) LookupArtwork(reqs []ArtworkRequest) map[string]string {
+	out := make(map[string]string, len(reqs))
+	if len(reqs) == 0 {
+		return out
+	}
+	// Group IDs by storefront so we make one call per country.
+	byCountry := make(map[string][]string)
+	for _, r := range reqs {
+		country := strings.ToLower(strings.TrimSpace(r.Storefront))
+		if country == "" {
+			country = "us"
+		}
+		byCountry[country] = append(byCountry[country], r.ID)
+	}
+	for country, ids := range byCountry {
+		// iTunes lookup supports up to ~200 comma-separated IDs per call;
+		// chunk smaller to keep individual responses snappy.
+		const chunk = 100
+		for i := 0; i < len(ids); i += chunk {
+			end := i + chunk
+			if end > len(ids) {
+				end = len(ids)
+			}
+			idCSV := strings.Join(ids[i:end], ",")
+			u := "https://itunes.apple.com/lookup?id=" + url.QueryEscape(idCSV) + "&entity=software&country=" + url.QueryEscape(country)
+			client := &http.Client{Timeout: 6 * time.Second}
+			resp, err := client.Get(u)
+			if err != nil {
+				continue
+			}
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if rerr != nil {
+				continue
+			}
+			var data struct {
+				Results []struct {
+					TrackID       int64  `json:"trackId"`
+					ArtworkURL60  string `json:"artworkUrl60"`
+					ArtworkURL100 string `json:"artworkUrl100"`
+					ArtworkURL512 string `json:"artworkUrl512"`
+				} `json:"results"`
+			}
+			if jerr := json.Unmarshal(body, &data); jerr != nil {
+				continue
+			}
+			for _, r := range data.Results {
+				// Prefer 100x100 (sharp enough at 2x in a 32px row, small to fetch).
+				art := r.ArtworkURL100
+				if art == "" {
+					art = r.ArtworkURL60
+				}
+				if art == "" {
+					art = r.ArtworkURL512
+				}
+				if art != "" {
+					out[strconv.FormatInt(r.TrackID, 10)] = art
+				}
+			}
+		}
+	}
+	return out
 }
 
 // lookupAppSize hits Apple's public iTunes Search lookup endpoint to get the

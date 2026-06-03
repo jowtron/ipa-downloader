@@ -20,6 +20,20 @@ export namespace main {
 	        this.price = source["price"];
 	    }
 	}
+	export class ArtworkRequest {
+	    id: string;
+	    storefront: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ArtworkRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.storefront = source["storefront"];
+	    }
+	}
 	export class AuthInfo {
 	    name: string;
 	    email: string;
@@ -60,6 +74,28 @@ export namespace main {
 	        this.name = source["name"];
 	        this.version = source["version"];
 	        this.error = source["error"];
+	    }
+	}
+	export class InstalledApp {
+	    bundleID: string;
+	    name: string;
+	    version: string;
+	    dsid: string;
+	    appStoreID: string;
+	    storefront: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new InstalledApp(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.bundleID = source["bundleID"];
+	        this.name = source["name"];
+	        this.version = source["version"];
+	        this.dsid = source["dsid"];
+	        this.appStoreID = source["appStoreID"];
+	        this.storefront = source["storefront"];
 	    }
 	}
 	export class LoginResult {

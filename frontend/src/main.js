@@ -7,6 +7,10 @@ import {
   Search,
   Download,
   ListVersions,
+  ListInstalledApps,
+  LookupArtwork,
+  SignedInDSID,
+  DeviceConnected,
   PickOutputDir,
   DefaultOutputDir,
 } from '../wailsjs/go/main/App';
@@ -46,8 +50,9 @@ app.innerHTML = `
 
   <section class="manual-row">
     <label>Direct:</label>
-    <input id="manualId" type="text" placeholder="Bundle ID or numeric App ID (for delisted apps)" autocomplete="off" />
+    <input id="manualId" type="text" placeholder="Bundle ID, App Store ID, or App Store URL (paste any)" autocomplete="off" />
     <button id="manualBtn">Download</button>
+    <button id="iphoneBtn" class="ghost" title="List apps installed on a USB-connected iPhone">From iPhone</button>
   </section>
 
   <section class="folder-row">
@@ -158,6 +163,17 @@ document.addEventListener('click', (e) => {
   if (openMenu && !openMenu.contains(e.target)) closeVersionMenu();
 });
 
+// Cmd/Ctrl+F focuses the iPhone filter when the list is loaded, else the
+// main search bar. Standard macOS "find" muscle memory.
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'f') {
+    const filter = document.getElementById('iphoneFilter');
+    e.preventDefault();
+    (filter || qEl).focus();
+    (filter || qEl).select?.();
+  }
+});
+
 async function openVersionMenu(chipEl) {
   closeVersionMenu();
   const bundleID = chipEl.dataset.bundle;
@@ -219,6 +235,24 @@ async function openVersionMenu(chipEl) {
   });
 }
 
+// parseAppleAppID extracts a numeric App Store ID from a variety of inputs:
+//   "918131840"                                 → "918131840"
+//   "https://apps.apple.com/au/app/idos-2/id918131840"  → "918131840"
+//   "apps.apple.com/us/app/idos/id918131840?mt=8"       → "918131840"
+//   "MND402402F" / "iDOS 2" / "" / "abc"        → null
+// Used to make the App ID input + Direct row tolerant of users pasting whatever
+// link they copied out of the App Store / receipt / past purchases page.
+function parseAppleAppID(s) {
+  const v = String(s || '').trim();
+  if (!v) return null;
+  // Apple App Store URLs always carry the ID as `/id<digits>` somewhere in the path.
+  const urlMatch = v.match(/\/id(\d{6,12})\b/);
+  if (urlMatch) return urlMatch[1];
+  // Standalone digits.
+  if (/^\d{6,12}$/.test(v)) return v;
+  return null;
+}
+
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
@@ -255,21 +289,130 @@ async function download(bundleID, btn, versionID = '') {
       setStatus(`Saved to ${res.outputPath}`, 'ok');
     } else {
       const err = res.error || 'unknown error';
+      if (/password token.*expired|token.*expired|session.*expired/i.test(err)) {
+        // ipatool auth has expired — re-login needed. Pop the sign-in panel
+        // and remember which download to auto-resume after the user re-auths.
+        btn.textContent = orig;
+        btn.disabled = false;
+        setStatus(
+          'Your ipatool session has expired (this happens every few weeks). Sign in again — your download will resume automatically.',
+          'error'
+        );
+        pendingRetryAfterLogin = { bundleID, versionID, btn };
+        showSignin();
+        return;
+      }
       if (/license|purchase|not.+purchase/i.test(err)) {
         // No license — auto-retry with --purchase (free apps will succeed,
         // paid apps will fail again with a clearer error)
         await retryWithPurchase(bundleID, btn, orig);
         return;
       }
+      // "app not found" from ipatool means the iTunes lookup endpoint can't
+      // resolve the bundle ID — typically because Apple wiped the record when
+      // the app was delisted. The purchase server still honours the license,
+      // so the workaround is to download by numeric App Store ID instead.
+      const row = btn.closest('.row');
+      const originalBundle = row?.dataset.originalBundle || bundleID;
+      // Show the App-ID prompt when:
+      //   (a) ipatool says "app not found" for a bundle ID (the classic case), or
+      //   (b) we're retrying with a user-supplied App ID and ipatool says the
+      //       item doesn't exist (their ID was wrong — let them try again).
+      const triedAppID = /^\d+$/.test(bundleID.trim()) && !!row?.dataset.originalBundle;
+      if (/app not found|item.*not.*exist|invalid.*item/i.test(err) &&
+          (!/^\d+$/.test(bundleID.trim()) || triedAppID)) {
+        showAppIDRetry(row, btn, orig, originalBundle, versionID, err);
+        return;
+      }
       btn.textContent = orig;
       btn.disabled = false;
-      setStatus(`Download failed: ${err}`, 'error');
+      // Account-mismatch hint: if the row carries a DSID and it differs from
+      // the signed-in one, upgrade the error message to flag the mismatch.
+      const rowDSID = row?.dataset.dsid || '';
+      if (rowDSID && signedInDSID && rowDSID !== signedInDSID) {
+        setStatus(
+          `Download failed: this app is licensed to Apple ID dsid ${rowDSID}, but ipatool is signed in as dsid ${signedInDSID}. Sign in with the other account to download. (raw: ${err})`,
+          'error'
+        );
+      } else {
+        setStatus(`Download failed: ${err}`, 'error');
+      }
     }
   } catch (e) {
     btn.textContent = orig;
     btn.disabled = false;
     setStatus(String(e), 'error');
   }
+}
+
+// Renders an inline retry input below the row when ipatool can't resolve a
+// delisted app's bundle ID. User pastes the numeric App Store ID (findable in
+// their Apple email receipt or at reportaproblem.apple.com), clicks Retry,
+// and we re-issue the download with -i instead of -b.
+function showAppIDRetry(row, btn, orig, bundleID, versionID, rawErr) {
+  btn.textContent = orig;
+  btn.disabled = false;
+  // Preserve the original bundle ID so we can always come back to it.
+  if (!row.dataset.originalBundle) row.dataset.originalBundle = bundleID;
+  const previousAttempt = row.dataset.lastAppId || '';
+  setStatus(
+    previousAttempt
+      ? `"${previousAttempt}" didn't work either. The App Store ID is a pure number, 9–10 digits long, like 1580768213. It is NOT the order number (e.g. MND402402F) or any document number — those are billing identifiers. Find it in your "Your receipt from Apple" email: click the app's link, the URL ends in /id1234567890.`
+      : `"${bundleID}" appears delisted from Apple's lookup index. Enter its numeric App Store ID (9–10 digits, e.g. 1580768213) to download by ID. Find it in your "Your receipt from Apple" email — click the iDOS 2 link in the receipt and the URL will end in /idNNNNNNNNNN.`,
+    'error'
+  );
+  // Avoid stacking multiple prompts on the same row
+  row.querySelector('.app-id-retry')?.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'app-id-retry';
+  wrap.innerHTML = `
+    <input type="text" class="app-id-input" placeholder="App Store ID — 9–10 digit number only (e.g. 1580768213)" inputmode="numeric" autocomplete="off" value="${escapeHtml(previousAttempt)}" />
+    <button class="app-id-retry-btn">Retry with App ID</button>
+    <button class="app-id-cancel ghost">Cancel</button>
+  `;
+  row.appendChild(wrap);
+  const input = wrap.querySelector('.app-id-input');
+  const retryBtn = wrap.querySelector('.app-id-retry-btn');
+  const cancelBtn = wrap.querySelector('.app-id-cancel');
+  setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 0);
+
+  // Auto-extract the App ID when the user pastes an App Store URL.
+  input.addEventListener('paste', (e) => {
+    const text = e.clipboardData?.getData('text') || '';
+    const extracted = parseAppleAppID(text);
+    if (extracted && extracted !== text.trim()) {
+      e.preventDefault();
+      input.value = extracted;
+      setStatus(`Extracted App Store ID ${extracted} from the link you pasted.`, 'ok');
+    }
+  });
+
+  const submit = async () => {
+    const id = parseAppleAppID(input.value);
+    if (!id) {
+      input.style.borderColor = '#ff7a7a';
+      setStatus(
+        `"${input.value.trim() || '(empty)'}" isn't an App Store ID. Paste either the raw number (9–10 digits, e.g. 1580768213) or the full App Store URL (e.g. https://apps.apple.com/au/app/idos-2/id918131840 — I'll grab the number after /id). Order numbers (MND...) and document numbers are different identifiers.`,
+        'error'
+      );
+      return;
+    }
+    wrap.remove();
+    row.dataset.lastAppId = id;
+    // Remap row identity to the App ID so progress/done events land here.
+    // We've already stashed originalBundle so future re-prompts can show it.
+    row.dataset.bundle = id;
+    btn.dataset.bundle = id;
+    download(id, btn, versionID);
+  };
+  retryBtn.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submit();
+  });
+  cancelBtn.addEventListener('click', () => wrap.remove());
 }
 
 async function retryWithPurchase(bundleID, btn, orig) {
@@ -319,8 +462,15 @@ function manualRowHTML(idOrBundle) {
 }
 
 function doManualDownload() {
-  const id = manualIdEl.value.trim();
+  let id = manualIdEl.value.trim();
   if (!id) return;
+  // Tolerate App Store URLs — extract the numeric ID before dispatching.
+  const extracted = parseAppleAppID(id);
+  if (extracted && extracted !== id) {
+    id = extracted;
+    manualIdEl.value = extracted;
+    setStatus(`Extracted App Store ID ${extracted} from the link.`, 'ok');
+  }
   // Insert (or reuse) a synthetic row at the top of results
   const existing = resultsEl.querySelector(`.row[data-bundle="${CSS.escape(id)}"]`);
   if (!existing) {
@@ -340,6 +490,241 @@ manualBtn.addEventListener('click', doManualDownload);
 manualIdEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') doManualDownload();
 });
+manualIdEl.addEventListener('paste', (e) => {
+  const text = e.clipboardData?.getData('text') || '';
+  const extracted = parseAppleAppID(text);
+  if (extracted && extracted !== text.trim()) {
+    e.preventDefault();
+    manualIdEl.value = extracted;
+    setStatus(`Extracted App Store ID ${extracted} from the App Store link.`, 'ok');
+  }
+});
+
+// --- iPhone-installed apps ---
+const iphoneBtn = $('iphoneBtn');
+let signedInDSID = ''; // populated by refreshSignedInDSID(); '' = unknown
+let pendingRetryAfterLogin = null; // {bundleID, versionID, btn} — resumed after sign-in
+let pendingOwnerDSID = ''; // DSID we hoped the user would sign in as; '' if no expectation
+
+async function refreshSignedInDSID() {
+  try {
+    signedInDSID = (await SignedInDSID()) || '';
+  } catch {
+    signedInDSID = '';
+  }
+}
+
+function dsidClass(rowDSID) {
+  if (!rowDSID) return '';
+  if (!signedInDSID) return 'dsid-unknown';
+  return rowDSID === signedInDSID ? 'dsid-match' : 'dsid-mismatch';
+}
+
+function dsidTitle(rowDSID) {
+  if (!rowDSID) return '';
+  if (!signedInDSID) return `Licensed to Apple ID dsid ${rowDSID}. Current ipatool sign-in is unknown.`;
+  if (rowDSID === signedInDSID) return `Licensed to the Apple ID currently signed in to ipatool (dsid ${rowDSID}).`;
+  return `Licensed to a DIFFERENT Apple ID (dsid ${rowDSID}) than the one signed in to ipatool (dsid ${signedInDSID}). Sign in with that account to download.`;
+}
+
+function filterIphoneRows(query) {
+  const q = query.trim().toLowerCase();
+  let shown = 0;
+  resultsEl.querySelectorAll('.row').forEach((row) => {
+    const hay = [
+      row.dataset.name,
+      row.dataset.bundle,
+      row.dataset.originalBundle,
+      row.dataset.appStoreId,
+    ].filter(Boolean).join(' ').toLowerCase();
+    const match = !q || hay.includes(q);
+    row.style.display = match ? '' : 'none';
+    if (match) shown++;
+  });
+  const counter = document.getElementById('iphoneFilterCount');
+  if (counter) counter.textContent = q ? `${shown}/${resultsEl.querySelectorAll('.row').length}` : '';
+}
+
+function renderInstalledApps(apps) {
+  if (!apps || apps.length === 0) {
+    resultsEl.innerHTML = '<div class="empty">No user apps found on the connected iPhone.</div>';
+    return;
+  }
+  // When iTunesMetadata gave us an App Store itemId, route the download through
+  // the numeric -i path directly — that bypasses ipatool's bundle→ID lookup,
+  // which is wiped by Apple for delisted apps. Bundle ID is still shown for
+  // human-readable display and version-menu lookups (those use the public API
+  // and would just fail silently for delisted apps; harmless).
+  const filterBar = `
+    <div class="filter-bar">
+      <div class="filter-input-wrap">
+        <input id="iphoneFilter" type="text" placeholder="Filter ${apps.length} apps — name, bundle ID, or App Store ID" autocomplete="off" />
+        <button id="iphoneFilterClear" class="filter-clear" title="Clear (Esc)" aria-label="Clear filter">×</button>
+      </div>
+      <span id="iphoneFilterCount" class="filter-count"></span>
+    </div>`;
+  resultsEl.innerHTML = filterBar + apps
+    .map((a) => {
+      const downloadID = a.appStoreID || a.bundleID;
+      const mismatched = a.dsid && signedInDSID && a.dsid !== signedInDSID;
+      const ownerBtn = mismatched
+        ? `<button class="signin-as-owner" data-target-dsid="${escapeHtml(a.dsid)}" title="Sign in as the Apple ID (dsid ${escapeHtml(a.dsid)}) that holds this app's license">Sign in as owner</button>`
+        : '';
+      return `
+    <div class="row" data-bundle="${escapeHtml(downloadID)}" data-original-bundle="${escapeHtml(a.bundleID)}" data-app-store-id="${escapeHtml(a.appStoreID || '')}" data-name="${escapeHtml(a.name)}" data-latest-version="${escapeHtml(a.version || '')}" data-dsid="${escapeHtml(a.dsid || '')}" data-source="iphone" style="--progress: 0%">
+      <img class="row-icon" data-app-store-id="${escapeHtml(a.appStoreID || '')}" alt="" />
+      <div class="row-main">
+        <div class="row-title">${escapeHtml(a.name)} <span class="row-badge row-badge-iphone">on iPhone</span></div>
+        <div class="row-sub">
+          <span class="bundle">${escapeHtml(a.bundleID)}</span>
+          <button class="version-chip" data-bundle="${escapeHtml(a.bundleID)}" title="Click to choose a different version">v${escapeHtml(a.version || '?')} ▾</button>
+          ${a.appStoreID ? `<span class="appid-chip" title="App Store itemId from this device's purchase metadata — used for download (works even for delisted apps)">id ${escapeHtml(a.appStoreID)}</span>` : ''}
+          ${a.dsid ? `<span class="dsid-chip ${dsidClass(a.dsid)}" title="${escapeHtml(dsidTitle(a.dsid))}">dsid ${escapeHtml(a.dsid)}</span>` : ''}
+          ${ownerBtn}
+          ${a.appStoreID ? '' : '<button class="app-id-link" title="No App Store metadata on this app (sideloaded?) — click to enter the App Store ID manually">Use App ID</button>'}
+          <span class="row-progress"></span>
+        </div>
+      </div>
+      <button class="dl-btn" data-bundle="${escapeHtml(downloadID)}">Download</button>
+    </div>`;
+    })
+    .join('');
+
+  resultsEl.querySelectorAll('.version-chip').forEach((chip) => {
+    chip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openVersionMenu(chip);
+    });
+  });
+  resultsEl.querySelectorAll('.app-id-link').forEach((link) => {
+    link.addEventListener('click', () => {
+      const row = link.closest('.row');
+      const dlBtn = row.querySelector('.dl-btn');
+      const versionID = row?.dataset.versionId || '';
+      // Use the original bundle for context in the prompt copy, regardless of
+      // whether the row already has an override applied.
+      const originalBundle = row.dataset.originalBundle || row.dataset.bundle;
+      showAppIDRetry(row, dlBtn, 'Download', originalBundle, versionID, '');
+    });
+  });
+  resultsEl.querySelectorAll('.dl-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const row = btn.closest('.row');
+      const versionID = row?.dataset.versionId || '';
+      download(btn.dataset.bundle, btn, versionID);
+    });
+  });
+  const filterInput = document.getElementById('iphoneFilter');
+  const filterClear = document.getElementById('iphoneFilterClear');
+  if (filterInput) {
+    const updateClearVisibility = () => {
+      if (filterClear) filterClear.classList.toggle('visible', !!filterInput.value);
+    };
+    filterInput.addEventListener('input', (e) => {
+      filterIphoneRows(e.target.value);
+      updateClearVisibility();
+    });
+    filterInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        filterInput.value = '';
+        filterIphoneRows('');
+        updateClearVisibility();
+      }
+    });
+    if (filterClear) {
+      filterClear.addEventListener('click', () => {
+        filterInput.value = '';
+        filterIphoneRows('');
+        updateClearVisibility();
+        filterInput.focus();
+      });
+    }
+    // Cmd+F (or /) jumps to the filter — standard "find" behaviour inside the list.
+    setTimeout(() => filterInput.focus(), 0);
+  }
+  // "Sign in as owner" — opens the sign-in panel with the target DSID stashed
+  // so we can confirm-or-warn after the user re-auths.
+  resultsEl.querySelectorAll('.signin-as-owner').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pendingOwnerDSID = btn.dataset.targetDsid || '';
+      const row = btn.closest('.row');
+      // Stash the row's download params so we can auto-resume after sign-in.
+      pendingRetryAfterLogin = {
+        bundleID: row.dataset.bundle,
+        versionID: row.dataset.versionId || '',
+        btn: row.querySelector('.dl-btn'),
+      };
+      setStatus(
+        `Sign in as the Apple ID with dsid ${pendingOwnerDSID} to download this app. The download will retry automatically once you've signed in.`,
+        'info'
+      );
+      showSignin();
+    });
+  });
+  // Fetch artwork in the background for every row with an App Store ID. Pass
+  // the storefront so region-locked apps (e.g. Service NSW in the AU store)
+  // resolve from the right catalog.
+  const requests = apps
+    .filter((a) => a.appStoreID)
+    .map((a) => ({ id: a.appStoreID, storefront: a.storefront || '' }));
+  if (requests.length) {
+    LookupArtwork(requests)
+      .then((map) => {
+        if (!map) return;
+        Object.entries(map).forEach(([id, url]) => {
+          if (!url) return;
+          resultsEl.querySelectorAll(`.row-icon[data-app-store-id="${CSS.escape(id)}"]`)
+            .forEach((img) => {
+              img.src = url;
+              img.classList.add('loaded');
+            });
+        });
+      })
+      .catch(() => {});
+  }
+}
+
+async function loadInstalledApps() {
+  iphoneBtn.disabled = true;
+  const orig = iphoneBtn.textContent;
+  iphoneBtn.textContent = 'Reading device…';
+  setStatus('Reading installed apps from iPhone…');
+  resultsEl.innerHTML = '<div class="empty">Reading installed apps from iPhone…</div>';
+  try {
+    // Make sure we have the signed-in DSID before rendering so chips colour correctly.
+    await refreshSignedInDSID();
+    const apps = await ListInstalledApps();
+    renderInstalledApps(apps);
+    const mismatches = signedInDSID
+      ? apps.filter((a) => a.dsid && a.dsid !== signedInDSID).length
+      : 0;
+    const msg = `${apps.length} app${apps.length === 1 ? '' : 's'} on iPhone` +
+      (mismatches ? ` — ${mismatches} licensed to a different Apple ID` : '');
+    setStatus(msg, mismatches ? 'info' : 'ok');
+  } catch (e) {
+    resultsEl.innerHTML = '';
+    setStatus(String(e), 'error');
+  } finally {
+    iphoneBtn.disabled = false;
+    iphoneBtn.textContent = orig;
+  }
+}
+
+iphoneBtn.addEventListener('click', loadInstalledApps);
+
+// Poll for iPhone presence. When a device is plugged in (and trusted), the
+// button glows so the user knows the action is meaningful right now.
+async function pollDeviceConnected() {
+  try {
+    const connected = await DeviceConnected();
+    iphoneBtn.classList.toggle('connected', !!connected);
+    iphoneBtn.title = connected
+      ? 'iPhone detected — click to list installed apps'
+      : 'List apps installed on a USB-connected iPhone';
+  } catch {}
+}
+pollDeviceConnected();
+setInterval(pollDeviceConnected, 3000);
 $('pickDirBtn').addEventListener('click', async () => {
   try {
     const dir = await PickOutputDir();
@@ -402,7 +787,7 @@ signoutBtn.addEventListener('click', async () => {
   } catch (e) {
     setStatus(String(e), 'error');
   }
-  await refreshAuth();
+  await refreshAuthAndCache();
   signoutBtn.disabled = false;
   signoutBtn.textContent = 'Sign out';
   currentAccountRow.classList.add('hidden');
@@ -428,7 +813,27 @@ async function submitSignin() {
     if (res.success) {
       hideSignin();
       setStatus('Signed in', 'ok');
-      await refreshAuth();
+      await refreshAuthAndCache();
+      // If the user clicked "Sign in as owner", check the freshly-cached DSID
+      // matches what we expected and warn them if they used the wrong Apple ID.
+      if (pendingOwnerDSID) {
+        if (signedInDSID && signedInDSID !== pendingOwnerDSID) {
+          setStatus(
+            `Signed in as dsid ${signedInDSID}, but the app you wanted is licensed to dsid ${pendingOwnerDSID}. Download will probably fail — sign out and try a different Apple ID.`,
+            'error'
+          );
+        } else if (signedInDSID === pendingOwnerDSID) {
+          setStatus(`Signed in as the owning account (dsid ${signedInDSID}). Retrying download…`, 'ok');
+        }
+        pendingOwnerDSID = '';
+      }
+      // If a download was paused because of a stale token (or the owner sign-in
+      // flow), resume it.
+      if (pendingRetryAfterLogin) {
+        const { bundleID, versionID, btn } = pendingRetryAfterLogin;
+        pendingRetryAfterLogin = null;
+        download(bundleID, btn, versionID);
+      }
     } else if (res.needs2FA) {
       signin2faRow.classList.remove('hidden');
       signinMsg.textContent = 'Check your trusted devices for a 2FA code. (A code only arrives if your password is correct.)';
@@ -522,6 +927,7 @@ async function refreshAuthAndCache() {
     if (info.email) lastKnownEmail = info.email;
     if (info.name) lastKnownName = info.name;
   } catch {}
+  await refreshSignedInDSID();
 }
 
 refreshAuthAndCache();
