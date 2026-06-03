@@ -1,6 +1,6 @@
 # ipa-downloader
 
-A small macOS GUI for [`ipatool`](https://github.com/majd/ipatool) — search the App Store, sign in with your Apple ID, and download `.ipa` files for apps tied to your account.
+A macOS GUI for [`ipatool`](https://github.com/majd/ipatool) — search the App Store, sign in with your Apple ID, and download `.ipa` files for apps tied to your account. Also lists every app installed on a USB-connected iPhone and resolves their App Store IDs automatically — even for delisted apps.
 
 Built with [Wails v2](https://wails.io/) (Go + a small vanilla-JS frontend).
 
@@ -10,18 +10,29 @@ Built with [Wails v2](https://wails.io/) (Go + a small vanilla-JS frontend).
 - **Sign in** to your Apple ID directly in the app, with 2FA handled in a follow-up prompt
 - **Download** an `.ipa` to a folder of your choice — the row itself becomes a progress bar as the file streams in
 - **Pick an older version** from a dropdown (most recent 25 versions of an app, with release dates)
-- **Direct download by bundle ID or numeric App ID** for delisted apps that don't appear in search
+- **Direct download by bundle ID, numeric App ID, or pasted App Store URL** — handy for delisted apps
+- **From iPhone** — list every app installed on a USB-connected iPhone, with their App Store IDs auto-resolved from each app's on-device `iTunesMetadata.plist`. The button glows when a phone is plugged in.
+- **Region-aware app icons** for the iPhone list — each row fetches its real App Store artwork from the storefront the app was actually purchased in (so AU-only apps come from the AU catalogue)
+- **Account ownership awareness** — each iPhone row shows the DSID (Apple account number) that owns the app, coloured green/red against your signed-in account. If it's red, a **Sign in as owner** button opens the sign-in panel and auto-resumes the download after re-auth.
+- **Live filter** over the iPhone list (Cmd+F, Esc to clear) with a clear button
+- **Token-expired auto-recovery** — when ipatool's session expires mid-download, the sign-in panel opens and the download resumes automatically once you re-auth
 
-All actual App Store work is delegated to `ipatool`; this is just a thin GUI on top.
+All actual App Store work is delegated to `ipatool`; this is a thin GUI on top, plus a small layer of libimobiledevice glue for the iPhone integration.
 
 ## Requirements
 
-- macOS (Apple Silicon — easy to extend to Intel by changing the `ipatool` path)
-- [`ipatool`](https://github.com/majd/ipatool) installed at `/opt/homebrew/bin/ipatool`
+- macOS (Apple Silicon — easy to extend to Intel by changing the homebrew paths)
+- [`ipatool`](https://github.com/majd/ipatool) for App Store auth and downloads:
   ```bash
   brew install ipatool
   ```
+- [`libimobiledevice`](https://libimobiledevice.org/) for the iPhone integration (`ideviceinstaller` + `idevice_id`):
+  ```bash
+  brew install libimobiledevice ideviceinstaller
+  ```
 - An Apple ID with at least one app in its purchase history (free apps work fine)
+
+If you don't need the iPhone integration, libimobiledevice is optional — the **From iPhone** button will simply tell you it can't find the tool.
 
 ## Building from source
 
@@ -51,23 +62,34 @@ wails dev
 
 ## Usage
 
-1. Click the auth pill in the top-right to open the sign-in panel.
-2. Enter your Apple ID email and password. If 2FA is required (it usually is), a code will be sent to your trusted devices — enter it in the code field that appears, and submit again.
-3. Search for an app, or paste a bundle ID / numeric App ID into the **Direct** field for delisted apps.
-4. Optionally click the version chip on a row (e.g. `v4.3.2 ▾`) to pick an older version.
-5. Hit **Download**. The row turns into a progress bar; the IPA lands in your chosen folder.
+1. **Sign in.** Click the auth pill in the top-right. Enter your Apple ID email and password. If 2FA is required (it usually is), enter the code Apple sends to your trusted devices.
+2. **Find an app** by:
+   - Typing into the search bar at the top, **or**
+   - Pasting a bundle ID, numeric App ID, or full App Store URL (e.g. `https://apps.apple.com/au/app/.../id1234567890`) into the **Direct** field — URLs are auto-parsed for the ID, **or**
+   - Plugging in an iPhone and clicking **From iPhone** to list everything installed.
+3. (Optional) Click the version chip on a row (`v4.3.2 ▾`) to pick an older version.
+4. Hit **Download**. The row turns into a progress bar; the IPA lands in your chosen folder.
+
+### Downloading delisted apps
+
+Apple wipes delisted apps from the public `itunes.apple.com/lookup?bundleId=...` endpoint, which is what ipatool uses to resolve bundle IDs into the numeric App IDs needed for download. Two ways around this:
+
+- **Easiest:** plug in an iPhone that has the delisted app installed. The **From iPhone** flow extracts the App Store ID directly from the device's on-disk purchase metadata, and the download "just works".
+- **Manual:** find the numeric App ID yourself (your Apple receipt email, `reportaproblem.apple.com`, or the App Store URL in your purchase history) and paste it into the **Direct** field. URLs are accepted — the ID is auto-extracted.
+
+The download itself still goes through Apple's purchase server using your signed-in account, so you must be signed in as the Apple ID that originally got the app.
 
 ## Limitations
 
 - Downloads are limited to apps your Apple ID has purchased (or downloaded for free) at some point. ipatool can't bypass App Store entitlements.
-- Search only finds apps currently live on the App Store. **Delisted apps require the bundle ID or App ID** — easiest sources are iMazing's app library, your Apple purchase history at <https://reportaproblem.apple.com>, or old Apple receipt emails.
 - The app is unsigned. On a fresh Mac, Gatekeeper will refuse to open it on first launch — right-click the `.app` and choose **Open** to bypass once.
-- Apple periodically invalidates the App Store auth token. If a download starts failing with "Sign In to the iTunes Store", click the auth pill and sign in again.
-- `ipatool` only emits a single result line per command (no incremental progress on stdout), so the progress bar is driven by polling the output file size on disk against Apple's iTunes Search API for the expected total. If iTunes Search doesn't know the size, the bar uses an indeterminate animation that fills on completion.
+- Apple periodically invalidates the App Store auth token. The app detects this and re-prompts sign-in automatically, but you'll need to click through 2FA each time.
+- `ipatool` only emits a single result line per command, so the progress bar polls the output file's size on disk against Apple's iTunes Search API for the expected total. If iTunes Search doesn't know the size, the bar animates indeterminately and fills on completion.
+- The first time you click **From iPhone**, macOS will ask you to allow access to the ipatool keychain entry — this is so the app can read the signed-in account's DSID for the ownership comparison. The DSID is then cached locally at `~/Library/Application Support/ipatool-gui/dsid` to skip future prompts.
 
 ## Credits
 
-This is a frontend for [`ipatool`](https://github.com/majd/ipatool) by [@majd](https://github.com/majd) — that project does the real work.
+This is a frontend for [`ipatool`](https://github.com/majd/ipatool) by [@majd](https://github.com/majd) — that project does the real heavy lifting. iPhone integration is built on the [libimobiledevice](https://libimobiledevice.org/) stack.
 
 ## License
 
