@@ -24,11 +24,37 @@ import (
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const ipatoolBin = "/opt/homebrew/bin/ipatool"
-const idevInstallerBin = "/opt/homebrew/bin/ideviceinstaller"
-const idevIDBin = "/opt/homebrew/bin/idevice_id"
-const plutilBin = "/usr/bin/plutil"
-const securityBin = "/usr/bin/security"
+// Wails GUI apps inherit a minimal PATH from launchd that doesn't include the
+// Homebrew bin dirs, so PATH-relative exec lookups won't find ipatool /
+// ideviceinstaller / idevice_id. Probe known absolute locations instead, so
+// the same binary works on Apple Silicon (/opt/homebrew) and Intel
+// (/usr/local) Macs without a per-arch build.
+func findTool(name string) string {
+	paths := []string{
+		"/opt/homebrew/bin/" + name, // Apple Silicon Homebrew
+		"/usr/local/bin/" + name,    // Intel Homebrew (or Apple Silicon under Rosetta)
+		"/usr/bin/" + name,          // system binaries (plutil, security)
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	// Last resort: PATH lookup. Usually empty in a Wails GUI but worth trying.
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	// Return the first canonical path so user-facing errors show a real path.
+	return paths[0]
+}
+
+var (
+	ipatoolBin       = findTool("ipatool")
+	idevInstallerBin = findTool("ideviceinstaller")
+	idevIDBin        = findTool("idevice_id")
+	plutilBin        = findTool("plutil")
+	securityBin      = findTool("security")
+)
 
 // ipatool stores its account in the macOS Keychain under this service name
 // (see ipatool source: cmd/constants.go). The stored value is a JSON blob
