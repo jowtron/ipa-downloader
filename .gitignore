@@ -5,6 +5,7 @@
 /ipatool-gui
 /ipa-downloader
 build/bin/
+build/ipatool
 
 # Frontend
 node_modules/

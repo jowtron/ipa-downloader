@@ -41,6 +41,14 @@ func findTool(name string) string {
 	if home, err := os.UserHomeDir(); err == nil {
 		paths = append(paths, filepath.Join(home, "Library", "Application Support", "ipatool-gui", "bin", name))
 	}
+	// Self-contained .app: build-app.sh bundles the patched ipatool at
+	// <app>/Contents/Resources/bin/<name> so a distributed app works without
+	// Homebrew or Go. exe is <app>/Contents/MacOS/<binary>, so Resources/bin is
+	// a sibling of MacOS. Checked after the Application Support override (a
+	// manual drop-in still wins) but before Homebrew (which may be stale).
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, filepath.Join(filepath.Dir(exe), "..", "Resources", "bin", name))
+	}
 	paths = append(paths,
 		"/opt/homebrew/bin/"+name, // Apple Silicon Homebrew
 		"/usr/local/bin/"+name,    // Intel Homebrew (or Apple Silicon under Rosetta)

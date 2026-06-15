@@ -60,6 +60,38 @@ For development with hot reload:
 wails dev
 ```
 
+## App Store auth — June 2026 patch (temporary)
+
+In June 2026 Apple's `26HOTFIX24` moved the App Store auth endpoint. Homebrew's
+released `ipatool` (v2.3.0) still hits the old endpoint and fails login with an
+empty-200 *"something went wrong"* — which also breaks downloads. The fix is
+upstream PR [majd/ipatool#490](https://github.com/majd/ipatool/pull/490) (open,
+not yet released). Until it ships in Homebrew, this repo vendors the change as a
+patch and builds a fixed `ipatool` itself:
+
+- **`patches/ipatool-auth-endpoint.patch`** — PR #490's diff, pinned to a known
+  upstream commit (MIT-licensed source; see `scripts/build-ipatool.sh`).
+- **`scripts/build-app.sh`** — builds the patched `ipatool`, runs `wails build`,
+  and bundles the binary inside the `.app` at `Contents/Resources/bin/ipatool`,
+  so the resulting app is **self-contained** (no Homebrew/Go needed to run it):
+  ```bash
+  scripts/build-app.sh
+  open build/bin/ipatool-gui.app
+  ```
+- **`scripts/build-ipatool.sh`** — if you'd rather keep using `wails build`,
+  this builds the patched `ipatool` and installs it to
+  `~/Library/Application Support/ipatool-gui/bin/ipatool`, which the app prefers
+  over Homebrew's copy.
+
+`app.go`'s `findTool` resolves `ipatool` in this order: the Application Support
+override → the bundled copy inside the `.app` → Homebrew → `/usr/local` →
+`/usr/bin`. So either script above takes precedence over a stale Homebrew build.
+
+> **When upstream ships the fix:** delete `patches/`, `scripts/build-ipatool.sh`,
+> the bundling step in `scripts/build-app.sh`, and this section — then go back to
+> a plain `brew install ipatool` + `wails build`. Tracking:
+> [majd/ipatool#437](https://github.com/majd/ipatool/issues/437).
+
 ## Usage
 
 1. **Sign in.** Click the auth pill in the top-right. Enter your Apple ID email and password. If 2FA is required (it usually is), enter the code Apple sends to your trusted devices.
