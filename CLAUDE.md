@@ -83,13 +83,17 @@ The app icon is built from `build/appicon.png` (1024×1024, 32-bit RGBA — do *
 
 ## Related memory references
 
-Cross-session memory entries in `~/.claude/projects/-Users-joseph-Claude-Code-fodmap-monash-scrape/memory/`:
+Cross-session memory entries for this project live in `~/.claude/projects/-Users-joseph-Claude-Code-ipatool-gui/memory/` (keyed off this working directory). An older, now-stale duplicate set exists under `…-fodmap-monash-scrape/memory/` from when this tool was worked on from that project — ignore it; the ipatool-gui dir is canonical.
 
 - `reference-idev-itunes-metadata` — `ideviceinstaller -a iTunesMetadata` exposes per-app App Store ID, purchase date, purchaser's Apple ID/DSID
 - `reference-plutil-data-json` — `plutil -convert json` rejects `<data>` and `<date>` elements; pre-rewrite to `<string>`
 - `reference-ideviceinstaller-list-syntax` — modern syntax for `ideviceinstaller list`
 - `reference-ipatool-token-expiry` — `ipatool auth info` shows cached metadata even after token expires; re-login fixes
 - `reference-wails-v2-dialogs-broken` — `window.confirm/alert/prompt` silently return undefined in Wails v2's WKWebView; never use them
+- `reference-wails-gui-path` — Wails GUI launched from Finder has no Homebrew bin in PATH; probe `/opt/homebrew/bin` + `/usr/local/bin`
+- `reference-macos-icon-cache` — flush icon cache after rebuild
+- `reference-fairplay-ipa-dump` — App Store IPAs stay FairPlay-encrypted
+- `project-ipatool-mzauth-block` — June 2026 "something went wrong"/empty-200 login was Apple's `26HOTFIX24` auth-endpoint move; fixed by a patched ipatool (PR #490) installed at `~/Library/Application Support/ipatool-gui/bin/`, which `findTool` now prefers over Homebrew's stale 2.3.0
 
 ## Pushing changes
 

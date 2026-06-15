@@ -1,12 +1,14 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,11 +32,20 @@ import (
 // the same binary works on Apple Silicon (/opt/homebrew) and Intel
 // (/usr/local) Macs without a per-arch build.
 func findTool(name string) string {
-	paths := []string{
-		"/opt/homebrew/bin/" + name, // Apple Silicon Homebrew
-		"/usr/local/bin/" + name,    // Intel Homebrew (or Apple Silicon under Rosetta)
-		"/usr/bin/" + name,          // system binaries (plutil, security)
+	paths := []string{}
+	// App-managed override, checked first: lets us ship a patched tool (e.g. an
+	// ipatool build carrying the June 2026 `26HOTFIX24` auth-endpoint fix that
+	// upstream Homebrew hasn't released yet) under our own Application Support
+	// dir, without touching Homebrew's binary. Drop a binary at
+	// ~/Library/Application Support/ipatool-gui/bin/<name> to take precedence.
+	if home, err := os.UserHomeDir(); err == nil {
+		paths = append(paths, filepath.Join(home, "Library", "Application Support", "ipatool-gui", "bin", name))
 	}
+	paths = append(paths,
+		"/opt/homebrew/bin/"+name, // Apple Silicon Homebrew
+		"/usr/local/bin/"+name,    // Intel Homebrew (or Apple Silicon under Rosetta)
+		"/usr/bin/"+name,          // system binaries (plutil, security)
+	)
 	for _, p := range paths {
 		if _, err := os.Stat(p); err == nil {
 			return p
@@ -44,8 +55,9 @@ func findTool(name string) string {
 	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
-	// Return the first canonical path so user-facing errors show a real path.
-	return paths[0]
+	// Return the canonical Homebrew path so user-facing errors show a real,
+	// install-able location (not the Application Support override that may not exist).
+	return "/opt/homebrew/bin/" + name
 }
 
 var (
@@ -695,6 +707,19 @@ func (a *App) Download(bundleID, outputDir, externalVersionID string, purchase b
 		res.Error = firstNonEmpty(raw.Error, raw.Message, err.Error())
 	}
 	if res.Success {
+		// Rename the saved file to the app's display name (e.g. "Groundwire_v8.6.ipa")
+		// instead of the bundle ID / numeric App Store ID it was written under.
+		// Best-effort: skip if the name can't be read or the target already exists.
+		if name := appNameFromIPA(res.OutputPath); name != "" {
+			named := filepath.Join(outputDir, sanitizeFilename(name)+suffix+".ipa")
+			if named != res.OutputPath {
+				if _, statErr := os.Stat(named); os.IsNotExist(statErr) {
+					if renameErr := os.Rename(res.OutputPath, named); renameErr == nil {
+						res.OutputPath = named
+					}
+				}
+			}
+		}
 		// Send a final 100% so the bar visibly fills even if polling missed it.
 		if fi, statErr := os.Stat(res.OutputPath); statErr == nil {
 			final := fi.Size()
@@ -869,6 +894,44 @@ func lookupAppSize(idOrBundle string) int64 {
 func sanitizeFilename(s string) string {
 	r := strings.NewReplacer("/", "_", ":", "_", " ", "_")
 	return r.Replace(s)
+}
+
+// itemNameRe pulls the app's human-readable display name ("itemName") out of an
+// IPA's iTunesMetadata.plist XML — e.g. "Groundwire" rather than the bundle ID
+// or numeric App Store ID. Same XML-only caveat as the other plist regexes, so
+// callers must run binary plists through plistToXML first.
+var itemNameRe = regexp.MustCompile(`<key>itemName</key>\s*<string>([^<]*)</string>`)
+
+// appNameFromIPA opens a downloaded .ipa (a zip) and returns the app's display
+// name from the bundled iTunesMetadata.plist. ipatool writes that plist into
+// every download, so this works for bundle-ID and numeric-ID downloads alike.
+// Returns "" if the metadata is missing or the name can't be read, in which
+// case the caller keeps the bundle-ID-based filename.
+func appNameFromIPA(ipaPath string) string {
+	zr, err := zip.OpenReader(ipaPath)
+	if err != nil {
+		return ""
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name != "iTunesMetadata.plist" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return ""
+		}
+		b, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return ""
+		}
+		if m := itemNameRe.FindSubmatch(plistToXML(b)); m != nil {
+			return strings.TrimSpace(html.UnescapeString(string(m[1])))
+		}
+		return ""
+	}
+	return ""
 }
 
 func errOrEmpty(err error) string {
