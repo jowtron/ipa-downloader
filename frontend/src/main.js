@@ -836,11 +836,23 @@ async function submitSignin() {
       }
     } else if (res.needs2FA) {
       signin2faRow.classList.remove('hidden');
-      signinMsg.textContent = 'Check your trusted devices for a 2FA code. (A code only arrives if your password is correct.)';
+      // Apple sends the same "verification required" reply for a wrong password
+      // on 2FA accounts, so we can't confirm the password yet. Tell the user what
+      // to do instead of making them wait for a push that may never come.
+      signinMsg.textContent =
+        'Apple wants a verification code. No push within ~30s? Get one on a trusted device: ' +
+        'Settings → your name → Sign-In & Security → Get Verification Code. ' +
+        'Apple confirms the password once you submit the code.';
       signinMsg.className = 'signin-msg signin-msg-info';
       setTimeout(() => signin2fa.focus(), 0);
     } else {
-      signinMsg.textContent = res.error || 'Sign in failed';
+      let msg = res.error || 'Sign in failed';
+      // With a code supplied, ipatool reports a wrong password as "apple did not
+      // complete verification" (same BadLogin reply). Say so plainly.
+      if (code && /did not complete verification|BadLogin/i.test(msg)) {
+        msg = 'Sign-in rejected. Either the password is wrong or the code expired. Re-check the password, get a fresh code, and try again.';
+      }
+      signinMsg.textContent = msg;
       signinMsg.className = 'signin-msg signin-msg-error';
       // Clear the 2FA field so they can try a fresh code; password may also be wrong
       signin2fa.value = '';

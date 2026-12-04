@@ -60,17 +60,21 @@ For development with hot reload:
 wails dev
 ```
 
-## App Store auth — June 2026 patch (temporary)
+## Patched ipatool — network resilience (temporary)
 
-In June 2026 Apple's `26HOTFIX24` moved the App Store auth endpoint. Homebrew's
-released `ipatool` (v2.3.0) still hits the old endpoint and fails login with an
-empty-200 *"something went wrong"* — which also breaks downloads. The fix is
-upstream PR [majd/ipatool#490](https://github.com/majd/ipatool/pull/490) (open,
-not yet released). Until it ships in Homebrew, this repo vendors the change as a
-patch and builds a fixed `ipatool` itself:
+Upstream `ipatool` v2.8.1 (which already includes the June 2026 `26HOTFIX24`
+auth-endpoint fix) fetches Apple's store configuration ("bag") from
+`init.itunes.apple.com` with a single 30-second attempt — on every sign-in and
+again before every license-acquiring download. On some networks that host
+stalls for 30 s+ while answering other requests in under a second, so sign-in
+and downloads fail with *"http2: timeout awaiting response headers"*. A single
+dropped connection while fetching the optional app icon also discarded a
+finished IPA. This repo vendors a fix as a patch and builds `ipatool` itself:
 
-- **`patches/ipatool-auth-endpoint.patch`** — PR #490's diff, pinned to a known
-  upstream commit (MIT-licensed source; see `scripts/build-ipatool.sh`).
+- **`patches/ipatool-network-resilience.patch`** — against tag v2.8.1
+  (MIT-licensed source; see `scripts/build-ipatool.sh`). Retries both bag
+  fetches, caches them in `~/Library/Caches/ipatool/` (12 h, with a 7-day
+  fallback), and retries the icon fetch before finishing the IPA without it.
 - **`scripts/build-app.sh`** — builds the patched `ipatool`, runs `wails build`,
   and bundles the binary inside the `.app` at `Contents/Resources/bin/ipatool`,
   so the resulting app is **self-contained** (no Homebrew/Go needed to run it):
@@ -87,10 +91,13 @@ patch and builds a fixed `ipatool` itself:
 override → the bundled copy inside the `.app` → Homebrew → `/usr/local` →
 `/usr/bin`. So either script above takes precedence over a stale Homebrew build.
 
-> **When upstream ships the fix:** delete `patches/`, `scripts/build-ipatool.sh`,
-> the bundling step in `scripts/build-app.sh`, and this section — then go back to
-> a plain `brew install ipatool` + `wails build`. Tracking:
-> [majd/ipatool#437](https://github.com/majd/ipatool/issues/437).
+> **When upstream has equivalent retry/caching:** delete `patches/`,
+> `scripts/build-ipatool.sh`, the bundling step in `scripts/build-app.sh`, and
+> this section — then go back to a plain `brew install ipatool` + `wails build`.
+
+> **Go 1.25+:** Wails v2.11's binding generator crashes with *"package … without
+> types was imported"*. `scripts/build-app.sh` pins `GOTOOLCHAIN=go1.24.11` for
+> the `wails build` step; for a bare `wails build`, prefix it the same way.
 
 ## Usage
 
