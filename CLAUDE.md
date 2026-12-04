@@ -26,9 +26,11 @@ A macOS Wails v2 GUI on top of `ipatool`, plus a layer of libimobiledevice integ
 ## Build / run
 
 ```bash
-wails build && open build/bin/ipatool-gui.app   # production build
-wails dev                                       # hot reload, dev mode
+scripts/build-app.sh && open build/bin/ipatool-gui.app   # production build, bundles patched ipatool
+GOTOOLCHAIN=go1.24.11 wails dev                           # hot reload, dev mode
 ```
+
+`wails build`/`wails dev` crash under Go 1.25+ ("package archive/zip without types was imported") — Wails v2.11's binding generator. Use `GOTOOLCHAIN=go1.24.11` (build-app.sh does this for you).
 
 After editing Go, the bindings under `frontend/wailsjs/go/` regenerate automatically.
 
@@ -73,6 +75,10 @@ The app icon is built from `build/appicon.png` (1024×1024, 32-bit RGBA — do *
 
 10. **gopls diagnostics complaining "could not import wails/v2/pkg/runtime"** are spurious — they appear because the `ipatool-gui` module isn't in the parent `/Users/joseph/Claude_Code` go.work. Real `wails build` succeeds. Same for "undefined: extractItemID" — gopls can't see the module so it thinks helpers in the same file don't exist. Ignore unless `wails build` actually fails.
 
+11. **`init.itunes.apple.com/bag.xml` can stall for 30 s+ while every other Apple host answers in <1 s.** Seen December 2026 from a UAE network: DNS/TCP/TLS finish in ~100 ms, then no response headers (time-to-first-byte varied 0.5–29 s at random, independent of User-Agent, `guid` or HTTP/1.1 vs 2). Upstream ipatool fetches that bag once with a 30 s limit on every login *and* before every purchase, so both fail with `http2: timeout awaiting response headers`. `patches/ipatool-network-resilience.patch` adds retries + an on-disk cache (`~/Library/Caches/ipatool/urlbag.json`, `purchase-bag-<guid>.plist`). If login/download breaks after an Apple endpoint change, delete those cache files first — they may hold a stale endpoint.
+
+12. **Apple sends the same "2FA required" reply for a wrong password on 2FA accounts.** ipatool only reports bad credentials when Apple sets `failureType`; otherwise the password is first checked when the code is submitted. Codes are often not pushed for this legacy auth flow — users should use Settings → Sign-In & Security → Get Verification Code. The sign-in hint in `main.js` says this.
+
 ## Coding conventions in this project
 
 - **Single-file Go backend.** No internal packages; everything in `app.go`.
@@ -93,7 +99,7 @@ Cross-session memory entries for this project live in `~/.claude/projects/-Users
 - `reference-wails-gui-path` — Wails GUI launched from Finder has no Homebrew bin in PATH; probe `/opt/homebrew/bin` + `/usr/local/bin`
 - `reference-macos-icon-cache` — flush icon cache after rebuild
 - `reference-fairplay-ipa-dump` — App Store IPAs stay FairPlay-encrypted
-- `project-ipatool-mzauth-block` — June 2026 "something went wrong"/empty-200 login was Apple's `26HOTFIX24` auth-endpoint move; fixed by a patched ipatool (PR #490) installed at `~/Library/Application Support/ipatool-gui/bin/`, which `findTool` now prefers over Homebrew's stale 2.3.0
+- `project-ipatool-mzauth-block` — June 2026 "something went wrong"/empty-200 login was Apple's `26HOTFIX24` auth-endpoint move; fixed by a patched ipatool (PR #490) installed at `~/Library/Application Support/ipatool-gui/bin/`, which `findTool` now prefers over Homebrew's stale 2.3.0. (Upstream v2.8.1 includes that fix, so the vendored patch is now `ipatool-network-resilience.patch` against v2.8.1 — see gotcha 11.)
 
 ## Pushing changes
 

@@ -33,10 +33,10 @@ import (
 // (/usr/local) Macs without a per-arch build.
 func findTool(name string) string {
 	paths := []string{}
-	// App-managed override, checked first: lets us ship a patched tool (e.g. an
-	// ipatool build carrying the June 2026 `26HOTFIX24` auth-endpoint fix that
-	// upstream Homebrew hasn't released yet) under our own Application Support
-	// dir, without touching Homebrew's binary. Drop a binary at
+	// App-managed override, checked first: lets us ship a patched tool (e.g. the
+	// ipatool build from scripts/build-ipatool.sh, with fixes upstream Homebrew
+	// doesn't have) under our own Application Support dir, without touching
+	// Homebrew's binary. Drop a binary at
 	// ~/Library/Application Support/ipatool-gui/bin/<name> to take precedence.
 	if home, err := os.UserHomeDir(); err == nil {
 		paths = append(paths, filepath.Join(home, "Library", "Application Support", "ipatool-gui", "bin", name))

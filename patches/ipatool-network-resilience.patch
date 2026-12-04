@@ -1,0 +1,664 @@
+diff --git a/cmd/common.go b/cmd/common.go
+index b419e7a..e3b9ad0 100644
+--- a/cmd/common.go
++++ b/cmd/common.go
+@@ -110,6 +110,7 @@ func initWithCommand(cmd *cobra.Command) {
+ 	stateDirectory := util.Must(prepareStateDirectory(dependencies.OS, dependencies.Machine.HomeDirectory()))
+ 	dependencies.CookieJar = newCookieJar(stateDirectory)
+ 	dependencies.Keychain = newKeychain(stateDirectory, interactive)
++	appstore.EnableBagCache(true)
+ 	dependencies.AppStore = appstore.NewAppStore(appstore.Args{
+ 		CookieJar:       dependencies.CookieJar,
+ 		OperatingSystem: dependencies.OS,
+diff --git a/internal/store/backend.go b/internal/store/backend.go
+index 0fc9277..cd94124 100644
+--- a/internal/store/backend.go
++++ b/internal/store/backend.go
+@@ -27,6 +27,7 @@ type Backend struct {
+ 	mu            sync.Mutex
+ 	image         []byte
+ 	bag           map[string]any
++	bagRaw        []byte
+ 	transport     *http.Transport
+ 	authTransport *http.Transport
+ }
+@@ -197,13 +198,10 @@ func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Re
+ 	b.mu.Unlock()
+ 
+ 	if input.Operation == "purchase" && bag == nil {
+-		response, err := b.execute(ctx, emulator.Request{URL: "https://init.itunes.apple.com/bag.xml?guid=" + strings.ToUpper(hex.EncodeToString(hardware)), Method: http.MethodGet, Operation: "bag"})
+-		if err != nil {
++		if err := b.loadPurchaseBag(ctx, strings.ToUpper(hex.EncodeToString(hardware))); err != nil {
+ 			return nil, fmt.Errorf("load purchase bag: %w", err)
+ 		}
+ 
+-		_ = response.Body.Close()
+-
+ 		b.mu.Lock()
+ 		bag = b.bag
+ 		b.mu.Unlock()
+@@ -274,6 +272,7 @@ func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Re
+ 		if e = apphttp.DecodePropertyList(data, &values); e == nil {
+ 			b.mu.Lock()
+ 			b.bag = values
++			b.bagRaw = data
+ 			b.mu.Unlock()
+ 		}
+ 	}
+diff --git a/internal/store/purchase_bag.go b/internal/store/purchase_bag.go
+new file mode 100644
+index 0000000..7db0ba3
+--- /dev/null
++++ b/internal/store/purchase_bag.go
+@@ -0,0 +1,130 @@
++package store
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/majd/ipatool/v2/internal/store/emulator"
++	apphttp "github.com/majd/ipatool/v2/pkg/http"
++)
++
++// init.itunes.apple.com can stall for 30s+ on some networks while answering
++// other requests in under a second. The purchase flow needs the full bag, so
++// serve a recently cached copy, otherwise retry, and fall back to an older
++// cached copy if every attempt fails.
++const (
++	purchaseBagAttempts = 3
++	purchaseBagFresh    = 12 * time.Hour
++	purchaseBagStale    = 7 * 24 * time.Hour
++)
++
++var purchaseBagCacheEnabled bool
++
++// EnablePurchaseBagCache turns on the on-disk purchase bag cache. Off by
++// default so tests and library users never touch shared state.
++func EnablePurchaseBagCache(enabled bool) { purchaseBagCacheEnabled = enabled }
++
++var purchaseBagCachePath = func(guid string) string {
++	if !purchaseBagCacheEnabled {
++		return ""
++	}
++
++	dir, err := os.UserCacheDir()
++	if err != nil {
++		return ""
++	}
++
++	return filepath.Join(dir, "ipatool", "purchase-bag-"+guid+".plist")
++}
++
++func (b *Backend) loadPurchaseBag(ctx context.Context, guid string) error {
++	path := purchaseBagCachePath(guid)
++	if b.useCachedPurchaseBag(path, purchaseBagFresh) {
++		return nil
++	}
++
++	var lastErr error
++
++	for attempt := 1; attempt <= purchaseBagAttempts; attempt++ {
++		if ctx.Err() != nil {
++			break
++		}
++
++		response, err := b.execute(ctx, emulator.Request{URL: "https://init.itunes.apple.com/bag.xml?guid=" + guid, Method: http.MethodGet, Operation: "bag"})
++		if err != nil {
++			lastErr = err
++
++			continue
++		}
++
++		_ = response.Body.Close()
++
++		b.mu.Lock()
++		raw, ok := b.bagRaw, b.bag != nil
++		b.mu.Unlock()
++
++		if ok {
++			savePurchaseBag(path, raw)
++
++			return nil
++		}
++
++		lastErr = fmt.Errorf("unusable bag response (HTTP %d)", response.StatusCode)
++	}
++
++	if b.useCachedPurchaseBag(path, purchaseBagStale) {
++		return nil
++	}
++
++	if lastErr == nil {
++		lastErr = errors.New("no bag available")
++	}
++
++	return lastErr
++}
++
++func (b *Backend) useCachedPurchaseBag(path string, maxAge time.Duration) bool {
++	if path == "" {
++		return false
++	}
++
++	info, err := os.Stat(path)
++	if err != nil || time.Since(info.ModTime()) >= maxAge {
++		return false
++	}
++
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return false
++	}
++
++	var values map[string]any
++	if apphttp.DecodePropertyList(data, &values) != nil || len(values) == 0 {
++		return false
++	}
++
++	b.mu.Lock()
++	b.bag = values
++	b.bagRaw = data
++	b.mu.Unlock()
++
++	return true
++}
++
++func savePurchaseBag(path string, data []byte) {
++	if path == "" || len(data) == 0 {
++		return
++	}
++
++	_ = os.MkdirAll(filepath.Dir(path), 0o700)
++
++	tmp := path + ".tmp"
++	if os.WriteFile(tmp, data, 0o600) == nil {
++		_ = os.Rename(tmp, path)
++	}
++}
+diff --git a/internal/store/purchase_bag_test.go b/internal/store/purchase_bag_test.go
+new file mode 100644
+index 0000000..15575f1
+--- /dev/null
++++ b/internal/store/purchase_bag_test.go
+@@ -0,0 +1,48 @@
++package store
++
++import (
++	"os"
++	"path/filepath"
++	"time"
++
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("Purchase bag cache", func() {
++	const plist = `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>authenticateAccount</key><string>https://auth.itunes.apple.com/auth/v1/native</string></dict></plist>`
++
++	var (
++		path    string
++		backend *Backend
++	)
++
++	BeforeEach(func() {
++		path = filepath.Join(GinkgoT().TempDir(), "purchase-bag-X.plist")
++		backend = &Backend{}
++	})
++
++	It("loads a fresh cached bag", func() {
++		savePurchaseBag(path, []byte(plist))
++		Expect(backend.useCachedPurchaseBag(path, purchaseBagFresh)).To(BeTrue())
++		Expect(backend.bag).To(HaveKeyWithValue("authenticateAccount", "https://auth.itunes.apple.com/auth/v1/native"))
++	})
++
++	It("ignores a cache older than the allowed age", func() {
++		savePurchaseBag(path, []byte(plist))
++		old := time.Now().Add(-2 * purchaseBagFresh)
++		Expect(os.Chtimes(path, old, old)).To(Succeed())
++		Expect(backend.useCachedPurchaseBag(path, purchaseBagFresh)).To(BeFalse())
++		Expect(backend.useCachedPurchaseBag(path, purchaseBagStale)).To(BeTrue())
++	})
++
++	It("ignores a corrupt cache", func() {
++		Expect(os.WriteFile(path, []byte("not a plist"), 0o600)).To(Succeed())
++		Expect(backend.useCachedPurchaseBag(path, purchaseBagFresh)).To(BeFalse())
++		Expect(backend.bag).To(BeNil())
++	})
++
++	It("is disabled unless the CLI enables it", func() {
++		Expect(purchaseBagCachePath("X")).To(BeEmpty())
++	})
++})
+diff --git a/pkg/appstore/appstore_bag.go b/pkg/appstore/appstore_bag.go
+index cd91f75..5f566af 100644
+--- a/pkg/appstore/appstore_bag.go
++++ b/pkg/appstore/appstore_bag.go
+@@ -71,7 +71,39 @@ func (t *appstore) bag(guid string) (BagOutput, error) {
+ }
+ 
+ // Download endpoints do not require the authentication-specific SAP configuration.
++//
++// init.itunes.apple.com can stall for 30s+ on some networks while answering
++// other requests in under a second, so: serve a recently cached bag, otherwise
++// retry on fresh connections, and fall back to an older cached bag if every
++// attempt fails.
+ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
++	if cached, age, ok := loadCachedBag(); ok && age < bagCacheFresh {
++		return cached, nil
++	}
++
++	var lastErr error
++	for attempt := 1; attempt <= bagFetchAttempts; attempt++ {
++		bag, err := t.fetchURLBagOnce(guid)
++		if err == nil {
++			saveCachedBag(bag)
++
++			return bag, nil
++		}
++
++		lastErr = err
++		if !isRetryableBagError(err) {
++			break
++		}
++	}
++
++	if cached, age, ok := loadCachedBag(); ok && age < bagCacheStale {
++		return cached, nil
++	}
++
++	return urlBag{}, lastErr
++}
++
++func (t *appstore) fetchURLBagOnce(guid string) (urlBag, error) {
+ 	res, err := t.bagClient.Send(t.bagRequest(guid))
+ 	if err != nil {
+ 		return urlBag{}, fmt.Errorf("failed to send http request: %w", err)
+diff --git a/pkg/appstore/appstore_bag_cache.go b/pkg/appstore/appstore_bag_cache.go
+new file mode 100644
+index 0000000..a1c7d3e
+--- /dev/null
++++ b/pkg/appstore/appstore_bag_cache.go
+@@ -0,0 +1,96 @@
++package appstore
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/majd/ipatool/v2/internal/store"
++	"github.com/majd/ipatool/v2/pkg/http"
++)
++
++const (
++	bagFetchAttempts = 3
++	bagCacheFresh    = 12 * time.Hour
++	bagCacheStale    = 7 * 24 * time.Hour
++)
++
++var bagCacheEnabled bool
++
++// EnableBagCache turns on the on-disk URL bag caches (login and purchase).
++// Off by default so library users and tests never read or write shared state;
++// the CLI turns it on.
++func EnableBagCache(enabled bool) {
++	bagCacheEnabled = enabled
++	store.EnablePurchaseBagCache(enabled)
++}
++
++var bagCachePath = func() string {
++	if !bagCacheEnabled {
++		return ""
++	}
++
++	dir, err := os.UserCacheDir()
++	if err != nil {
++		return ""
++	}
++
++	return filepath.Join(dir, "ipatool", "urlbag.json")
++}
++
++type cachedBag struct {
++	FetchedAt time.Time `json:"fetchedAt"`
++	Bag       urlBag    `json:"bag"`
++}
++
++func usableBag(b urlBag) bool {
++	return b.AuthEndpoint != "" && b.SAPSetupEndpoint != "" && b.SAPSetupCertEndpoint != "" && b.SAPVersion != ""
++}
++
++func loadCachedBag() (urlBag, time.Duration, bool) {
++	p := bagCachePath()
++	if p == "" {
++		return urlBag{}, 0, false
++	}
++
++	data, err := os.ReadFile(p)
++	if err != nil {
++		return urlBag{}, 0, false
++	}
++
++	var c cachedBag
++	if json.Unmarshal(data, &c) != nil || !usableBag(c.Bag) {
++		return urlBag{}, 0, false
++	}
++
++	return c.Bag, time.Since(c.FetchedAt), true
++}
++
++func saveCachedBag(b urlBag) {
++	p := bagCachePath()
++	if p == "" || !usableBag(b) {
++		return
++	}
++
++	data, err := json.Marshal(cachedBag{FetchedAt: time.Now(), Bag: b})
++	if err != nil {
++		return
++	}
++
++	_ = os.MkdirAll(filepath.Dir(p), 0o700)
++
++	tmp := p + ".tmp"
++	if os.WriteFile(tmp, data, 0o600) == nil {
++		_ = os.Rename(tmp, p)
++	}
++}
++
++// Transport failures (timeouts, resets) are worth retrying; a well-formed
++// non-200 answer from Apple is not.
++func isRetryableBagError(err error) bool {
++	var transportErr *http.TransportError
++
++	return errors.As(err, &transportErr)
++}
+diff --git a/pkg/appstore/appstore_bag_cache_test.go b/pkg/appstore/appstore_bag_cache_test.go
+new file mode 100644
+index 0000000..992e3ea
+--- /dev/null
++++ b/pkg/appstore/appstore_bag_cache_test.go
+@@ -0,0 +1,109 @@
++package appstore
++
++import (
++	"encoding/json"
++	"errors"
++	gohttp "net/http"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/majd/ipatool/v2/pkg/http"
++	"github.com/majd/ipatool/v2/pkg/util/machine"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++	"go.uber.org/mock/gomock"
++)
++
++var _ = Describe("AppStore (Bag retry and cache)", func() {
++	var (
++		ctrl          *gomock.Controller
++		mockBagClient *http.MockClient[bagResult]
++		mockMachine   *machine.MockMachine
++		as            AppStore
++		cacheFile     string
++		origPath      func() string
++	)
++
++	timeout := func() error {
++		return &http.TransportError{Err: errors.New("http2: timeout awaiting response headers")}
++	}
++	ok := func(http.Request) (http.Result[bagResult], error) {
++		return http.Result[bagResult]{StatusCode: gohttp.StatusOK, Data: validBagResult()}, nil
++	}
++
++	BeforeEach(func() {
++		ctrl = gomock.NewController(GinkgoT())
++		mockBagClient = http.NewMockClient[bagResult](ctrl)
++		mockMachine = machine.NewMockMachine(ctrl)
++		mockMachine.EXPECT().MacAddress().Return("00:11:22:33:44:55", nil).AnyTimes()
++		as = &appstore{bagClient: mockBagClient, machine: mockMachine}
++		cacheFile = filepath.Join(GinkgoT().TempDir(), "urlbag.json")
++		origPath = bagCachePath
++		bagCachePath = func() string { return cacheFile }
++	})
++
++	AfterEach(func() {
++		bagCachePath = origPath
++		ctrl.Finish()
++	})
++
++	It("retries transport timeouts and caches the bag it gets", func() {
++		gomock.InOrder(
++			mockBagClient.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{}, timeout()),
++			mockBagClient.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{}, timeout()),
++			mockBagClient.EXPECT().Send(gomock.Any()).DoAndReturn(ok),
++		)
++		_, err := as.Bag(BagInput{})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(cacheFile).To(BeAnExistingFile())
++	})
++
++	It("serves a fresh cached bag without touching the network", func() {
++		mockBagClient.EXPECT().Send(gomock.Any()).DoAndReturn(ok).Times(1)
++		_, err := as.Bag(BagInput{})
++		Expect(err).NotTo(HaveOccurred())
++		_, err = as.Bag(BagInput{})
++		Expect(err).NotTo(HaveOccurred())
++	})
++
++	It("falls back to a stale cached bag when every attempt times out", func() {
++		saveCachedBag(validBagResult().URLBag)
++		Expect(cacheFile).To(BeAnExistingFile())
++		backdateCache(cacheFile, bagCacheFresh*2)
++
++		mockBagClient.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{}, timeout()).Times(bagFetchAttempts)
++		_, err := as.Bag(BagInput{})
++		Expect(err).NotTo(HaveOccurred())
++	})
++
++	It("fails after all attempts when there is no cache", func() {
++		mockBagClient.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{}, timeout()).Times(bagFetchAttempts)
++		_, err := as.Bag(BagInput{})
++		Expect(err).To(MatchError(ContainSubstring("timeout awaiting response headers")))
++	})
++
++	It("does not retry a non-transport failure", func() {
++		mockBagClient.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{StatusCode: gohttp.StatusServiceUnavailable}, nil).Times(1)
++		_, err := as.Bag(BagInput{})
++		Expect(err).To(HaveOccurred())
++	})
++
++	It("is disabled unless the CLI enables it", func() {
++		bagCachePath = origPath
++		Expect(bagCachePath()).To(BeEmpty())
++	})
++})
++
++func backdateCache(path string, by time.Duration) {
++	data, err := os.ReadFile(path)
++	Expect(err).NotTo(HaveOccurred())
++
++	var c cachedBag
++	Expect(json.Unmarshal(data, &c)).To(Succeed())
++	c.FetchedAt = c.FetchedAt.Add(-by)
++
++	out, err := json.Marshal(c)
++	Expect(err).NotTo(HaveOccurred())
++	Expect(os.WriteFile(path, out, 0o600)).To(Succeed())
++}
+diff --git a/pkg/appstore/appstore_download.go b/pkg/appstore/appstore_download.go
+index 9b6b090..7580e9d 100644
+--- a/pkg/appstore/appstore_download.go
++++ b/pkg/appstore/appstore_download.go
+@@ -128,9 +128,16 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+ 		return DownloadOutput{}, fmt.Errorf("failed to validate package platform: %w", err)
+ 	}
+ 
+-	artwork, err := t.downloadArtwork(input.Context, item.ArtworkURL)
++	// The artwork only adds an optional iTunesArtwork icon to the package, so a
++	// flaky image CDN must not throw away a completed app download: retry, then
++	// continue without it. Cancellation still aborts.
++	artwork, err := t.downloadArtworkWithRetry(input.Context, item.ArtworkURL)
+ 	if err != nil {
+-		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", err)
++		if ctxErr := contextErr(input.Context); ctxErr != nil {
++			return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", ctxErr)
++		}
++
++		artwork = nil
+ 	}
+ 
+ 	if err := t.applyPatches(item, input.Account, tmpPath, destination, artwork); err != nil {
+diff --git a/pkg/appstore/appstore_download_artwork.go b/pkg/appstore/appstore_download_artwork.go
+index 7accf0d..27a8154 100644
+--- a/pkg/appstore/appstore_download_artwork.go
++++ b/pkg/appstore/appstore_download_artwork.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"time"
+ )
+ 
+ func (t *appstore) downloadArtwork(ctx context.Context, url string) ([]byte, error) {
+@@ -44,3 +45,36 @@ func (t *appstore) downloadArtwork(ctx context.Context, url string) ([]byte, err
+ 
+ 	return data, nil
+ }
++
++const artworkAttempts = 3
++
++// artworkRetryDelay is a variable so tests can shorten it.
++var artworkRetryDelay = 500 * time.Millisecond
++
++func (t *appstore) downloadArtworkWithRetry(ctx context.Context, url string) ([]byte, error) {
++	var lastErr error
++
++	for attempt := 1; attempt <= artworkAttempts; attempt++ {
++		data, err := t.downloadArtwork(ctx, url)
++		if err == nil {
++			return data, nil
++		}
++
++		lastErr = err
++		if contextErr(ctx) != nil || attempt == artworkAttempts {
++			break
++		}
++
++		time.Sleep(time.Duration(attempt) * artworkRetryDelay)
++	}
++
++	return nil, lastErr
++}
++
++func contextErr(ctx context.Context) error {
++	if ctx == nil {
++		return nil
++	}
++
++	return ctx.Err()
++}
+diff --git a/pkg/appstore/appstore_download_artwork_retry_test.go b/pkg/appstore/appstore_download_artwork_retry_test.go
+new file mode 100644
+index 0000000..643cc73
+--- /dev/null
++++ b/pkg/appstore/appstore_download_artwork_retry_test.go
+@@ -0,0 +1,88 @@
++package appstore
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
++)
++
++func withFastArtworkRetry(t *testing.T) {
++	t.Helper()
++
++	orig := artworkRetryDelay
++	artworkRetryDelay = time.Millisecond
++
++	t.Cleanup(func() { artworkRetryDelay = orig })
++}
++
++func TestDownloadArtworkRetriesTransientFailures(t *testing.T) {
++	withFastArtworkRetry(t)
++
++	requests := 0
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		requests++
++		if requests < artworkAttempts {
++			w.WriteHeader(http.StatusServiceUnavailable)
++
++			return
++		}
++
++		_, _ = io.WriteString(w, "artwork bytes")
++	}))
++	defer server.Close()
++
++	store := &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()}
++
++	data, err := store.downloadArtworkWithRetry(context.Background(), server.URL)
++	if err != nil || string(data) != "artwork bytes" {
++		t.Fatalf("expected artwork after retries, got %q, %v", data, err)
++	}
++
++	if requests != artworkAttempts {
++		t.Fatalf("expected %d requests, got %d", artworkAttempts, requests)
++	}
++}
++
++func TestDownloadArtworkGivesUpAfterAllAttempts(t *testing.T) {
++	withFastArtworkRetry(t)
++
++	requests := 0
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		requests++
++		w.WriteHeader(http.StatusServiceUnavailable)
++	}))
++	defer server.Close()
++
++	store := &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()}
++
++	if _, err := store.downloadArtworkWithRetry(context.Background(), server.URL); err == nil {
++		t.Fatal("expected an error once every attempt fails")
++	}
++
++	if requests != artworkAttempts {
++		t.Fatalf("expected %d requests, got %d", artworkAttempts, requests)
++	}
++}
++
++func TestDownloadArtworkStopsOnCancel(t *testing.T) {
++	withFastArtworkRetry(t)
++
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusServiceUnavailable)
++	}))
++	defer server.Close()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++
++	store := &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()}
++
++	if _, err := store.downloadArtworkWithRetry(ctx, server.URL); err == nil {
++		t.Fatal("expected cancellation to surface")
++	}
++}
